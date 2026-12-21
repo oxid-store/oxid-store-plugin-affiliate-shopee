@@ -1,0 +1,40 @@
+{
+  "slug": "affiliate-shopee",
+  "name": "Shopee Affiliate Sync",
+  "version": "0.1.0",
+  "author": "OxidStore",
+  "description": "Syncs affiliate offer prices from Shopee into the catalog on a schedule. Sandbox mode answers with mock offers and makes no network calls.",
+  "type": "integration",
+  "category": "marketing",
+  "permissions": ["open-api.affiliate.shopee.com"],
+  "integration": {
+    "schedule_minutes": 60,
+    "actions": ["upsert_product", "set_variant_stock"]
+  },
+  "capabilities": { "read": ["products"] },
+  "config_schema": [
+    {
+      "key": "affiliate_id",
+      "label": "Affiliate ID",
+      "type": "text",
+      "required": true,
+      "description": "Your Shopee affiliate ID, shown in the affiliate dashboard."
+    },
+    {
+      "key": "secret_key",
+      "label": "Secret key",
+      "type": "password",
+      "required": true,
+      "secret": true,
+      "description": "API secret used to sign affiliate API calls. Never logged."
+    },
+    {
+      "key": "sandbox",
+      "label": "Sandbox",
+      "type": "boolean",
+      "required": false,
+      "default": true,
+      "description": "On: uses mock offers and makes no network calls. Off: calls the live affiliate API. The schedule runs at least every 5 minutes; this package asks for 60."
+    }
+  ]
+}
