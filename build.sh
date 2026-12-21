@@ -17,6 +17,6 @@ docker run --rm \
 STAGE="$(mktemp -d)"
 cp "$HERE/manifest.json" "$STAGE/manifest.json"
 cp "$HERE/target/wasm32-unknown-unknown/release/oxid_store_plugin_affiliate_shopee.wasm" "$STAGE/plugin.wasm"
-(cd "$STAGE" && zip -q "$OUT/affiliate-shopee.oxid" manifest.json plugin.wasm)
+OUT="$OUT" STAGE="$STAGE" NAME="affiliate-shopee.oxid" python3 -c 'import os,zipfile; out=os.environ["OUT"]; z=zipfile.ZipFile(os.path.join(out,os.environ["NAME"]),"w",zipfile.ZIP_DEFLATED); [z.write(os.path.join(os.environ["STAGE"],f),f) for f in ("manifest.json","plugin.wasm")]; z.close()'
 rm -rf "$STAGE"
 echo "wrote $OUT/affiliate-shopee.oxid"
