@@ -1,28 +1,33 @@
 //! Isolated Shopee Affiliate provider client.
 //!
-//! Everything this plugin knows about the provider lives here: endpoints, the
-//! GraphQL `productOfferV2` shape, the mock used while the real API is out of
-//! reach, and the mapping from an offer to a `ProductSync` action the core
-//! understands. `lib.rs` only moves data between the core and this module.
+//! Everything this plugin knows about the provider lives here: endpoint,
+//! SHA256 request signing, the GraphQL `productOfferV2` query/response shapes,
+//! and the mapping to `upsert_product` actions. `lib.rs` only moves data
+//! between the core and this module.
 //!
 //! Money is integer cents (`i64`) everywhere. No floats, no exceptions.
 
+use std::fmt::Write as _;
+
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 /// Live GraphQL endpoint of the Shopee Affiliate Open API. Named in
 /// `manifest.json` `permissions`, the only host this plugin may call.
-pub const LIVE_GRAPHQL_URL: &str = "https://open-api.affiliate.shopee.com/graphql";
+pub const LIVE_GRAPHQL_URL: &str = "https://open-api.affiliate.shopee.com.br/graphql";
+
+/// Max length kept when formatting a GraphQL error message.
+const MAX_ERROR_MESSAGE_CHARS: usize = 200;
 
 /// Credentials read from the plugin settings (never logged).
 pub struct Credentials {
     pub affiliate_id: String,
     pub secret_key: String,
-    pub sandbox: bool,
 }
 
 impl Credentials {
     /// Reads the settings the core hands to `on_schedule` / `self_test`.
-    /// `sandbox` defaults to `true` so a fresh install makes no network calls.
+    /// Unknown older keys are ignored.
     pub fn from_config(config: &Value) -> Result<Self, String> {
         let text = |key: &str| {
             config
@@ -40,75 +45,55 @@ impl Credentials {
         if secret_key.is_empty() {
             return Err("fill in secret_key".to_string());
         }
-        Ok(Self { affiliate_id, secret_key, sandbox: config_bool(config, "sandbox", true) })
-    }
-
-    /// True while there is no point calling the provider: sandbox mode, or the
-    /// documented throwaway credentials used to exercise the flow.
-    pub fn use_mock(&self) -> bool {
-        if self.sandbox {
-            return true;
-        }
-        let looks_fake = |s: &str| {
-            let s = s.trim().to_lowercase();
-            s == "test" || s == "fake" || s == "changeme" || s.starts_with("test-")
-        };
-        looks_fake(&self.affiliate_id) || looks_fake(&self.secret_key)
+        Ok(Self { affiliate_id, secret_key })
     }
 }
 
-/// Reads a boolean setting, accepting the bool and the usual string forms the
-/// Admin may store. Missing key falls back to `default`.
-pub fn config_bool(config: &Value, key: &str, default: bool) -> bool {
-    match config.get(key) {
-        None => default,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_i64().unwrap_or_default() != 0,
-        Some(Value::String(s)) => {
-            matches!(s.trim().to_lowercase().as_str(), "true" | "1" | "yes" | "on")
-        }
-        _ => default,
-    }
-}
-
-/// One affiliate offer matched to one store variant. Prices are integer cents.
+/// Price range returned by `productOfferV2` for one Shopee item.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Offer {
-    pub sku: String,
-    pub price_cents: i64,
-    pub stock_quantity: Option<i32>,
+pub struct ItemOffer {
+    pub item_id: i64,
+    pub price_min_cents: i64,
+    pub price_max_cents: i64,
 }
 
-/// Mock fixture: exact offers for the SKUs the README and the tests use.
-const MOCK_FIXTURE: [(&str, i64, i32); 2] =
-    [("CAMISETA-P", 4990, 12), ("CAMISETA-M", 5490, 7)];
-
-/// Stand-in for the provider while its API answers sit behind a login nobody
-/// has here. Deterministic per SKU so a scheduled run is idempotent: the same
-/// catalog always maps to the same actions.
-pub fn mock_offers(skus: &[String]) -> Vec<Offer> {
-    skus.iter()
-        .map(|sku| {
-            let key = sku.trim().to_uppercase();
-            if let Some((_, price, stock)) =
-                MOCK_FIXTURE.iter().find(|(s, _, _)| *s == key)
-            {
-                Offer { sku: key, price_cents: *price, stock_quantity: Some(*stock) }
-            } else {
-                let sum: u64 = key.bytes().map(u64::from).sum();
-                Offer {
-                    sku: key,
-                    price_cents: 1990 + (sum % 5000) as i64,
-                    stock_quantity: Some((10 + sum % 20) as i32),
-                }
-            }
-        })
-        .collect()
+/// Error returned while querying or parsing a single item offer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfferError {
+    pub code: Option<i64>,
+    pub message: String,
 }
 
-/// Turns a decimal price string such as `"19.90"` into integer cents without
-/// touching floats. Returns `None` for anything that is not a plain
-/// non-negative decimal with at most two fraction digits.
+impl OfferError {
+    /// True for API errors that apply to the whole run (bad credentials or
+    /// signature, rate limit, or no API access).
+    pub fn is_fatal(&self) -> bool {
+        matches!(self.code, Some(10020 | 10030 | 10035))
+    }
+
+    pub fn display(&self) -> String {
+        match self.code {
+            Some(c) => format!("code {c}: {}", self.message),
+            None => self.message.clone(),
+        }
+    }
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in text.chars().enumerate() {
+        if i >= max {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Turns a positive decimal price string such as `"19.90"` or `"29.900"` into
+/// integer cents without touching floats. Accepts trailing zeros beyond two
+/// fraction digits; rejects other extra digits, zero, and negative values.
 pub fn decimal_price_to_cents(raw: &str) -> Option<i64> {
     let raw = raw.trim().replace(',', ".");
     if raw.is_empty() || raw.starts_with('-') || raw.starts_with('+') {
@@ -116,8 +101,8 @@ pub fn decimal_price_to_cents(raw: &str) -> Option<i64> {
     }
     let mut parts = raw.split('.');
     let whole = parts.next()?;
-    let frac = parts.next().unwrap_or("");
-    if parts.next().is_some() || whole.is_empty() || frac.len() > 2 {
+    let mut frac = parts.next().unwrap_or("");
+    if parts.next().is_some() || whole.is_empty() {
         return None;
     }
     if !whole.bytes().all(|b| b.is_ascii_digit())
@@ -125,149 +110,191 @@ pub fn decimal_price_to_cents(raw: &str) -> Option<i64> {
     {
         return None;
     }
-    let cents: i64 = whole.parse().ok()?;
+    if frac.len() > 2 {
+        if !frac[2..].bytes().all(|b| b == b'0') {
+            return None;
+        }
+        frac = &frac[..2];
+    }
+    let whole_val: i64 = whole.parse().ok()?;
     let frac_cents: i64 = match frac.len() {
         0 => 0,
         1 => frac.parse::<i64>().ok()? * 10,
         _ => frac.parse().ok()?,
     };
-    cents.checked_mul(100)?.checked_add(frac_cents)
+    let total = whole_val.checked_mul(100)?.checked_add(frac_cents)?;
+    if total <= 0 {
+        return None;
+    }
+    Some(total)
 }
 
-/// Builds the `upsert_product` action for one offer. `parent_sku` groups the
-/// variants of one product; unknown SKUs join the product of their
-/// `parent_sku` instead of going on sale.
-pub fn offer_to_sync(parent_sku: &str, offer: &Offer) -> Value {
-    json!({
-        "type": "upsert_product",
-        "sku": offer.sku,
-        "parent_sku": parent_sku,
-        "price_cents": offer.price_cents,
-    })
+fn value_to_price_cents(value: &Value) -> Option<i64> {
+    match value {
+        Value::String(s) => decimal_price_to_cents(s),
+        Value::Number(n) => decimal_price_to_cents(&n.to_string()),
+        _ => None,
+    }
 }
 
-/// Builds the `set_variant_stock` action for one offer, when it carries stock.
-pub fn offer_to_stock(offer: &Offer) -> Option<Value> {
-    offer.stock_quantity.map(|stock_quantity| {
-        json!({
-            "type": "set_variant_stock",
-            "sku": offer.sku,
-            "stock_quantity": stock_quantity,
-        })
-    })
+fn value_to_item_id(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) => n.as_i64().filter(|id| *id > 0),
+        Value::String(s) => s.trim().parse::<i64>().ok().filter(|id| *id > 0),
+        _ => None,
+    }
 }
 
-// ---------------------------------------------------------------------------
-// PONTO DE TROCA — REAL_CALL: live provider call.
-// ---------------------------------------------------------------------------
-// `mock_offers` above answers today. To go live, keep every signature in this
-// module and swap the *source* of the offers: replace the `mock_offers` call
-// in `lib.rs` with `fetch_live_offers`, implemented as:
-//
-// 1. `let (url, headers, body) = build_live_request(creds, &skus);`
-// 2. `let resp = extism_pdk::http::request(&req, Some(body))?;`
-//    (core allows only the `permissions` hosts; the body is signed with
-//    `secret_key` — never logged)
-// 3. `parse_live_response(&resp.body())`
-//
-// Nothing else changes: mapping and tests below stay valid because the live
-// path returns the same `Offer` values.
+/// Computes lowercase hex `sha256(app_id + timestamp + body + secret)`.
+/// Plain concatenation (not HMAC), matching the Shopee Affiliate Open API spec.
+pub fn sign_request(app_id: &str, timestamp: i64, body: &str, secret: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(app_id.as_bytes());
+    hasher.update(timestamp.to_string().as_bytes());
+    hasher.update(body.as_bytes());
+    hasher.update(secret.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
 
-/// Builds a `productOfferV2` GraphQL request for the live path. Returns the
-/// URL, the headers (without the signature) and the JSON body. The exact
-/// signing rule ships with the provider credentials; add the `sign` header at
-/// the marked line in `lib.rs::fetch_live_offers`, computed over `body`.
-pub fn build_live_request(skus: &[String]) -> (String, Vec<(String, String)>, String) {
-    let body = json!({
-        "query": "query offers($q: String!) { productOfferV2(keyword: $q, limit: 50) { nodes { sku price stock } } }",
-        "variables": { "q": skus.join(" ") },
-    });
+/// Builds the signed `productOfferV2` GraphQL request for one `itemId`.
+/// Returns `(url, headers, exact_body_bytes_as_string)`.
+pub fn build_live_request(
+    creds: &Credentials,
+    item_id: i64,
+    timestamp: i64,
+) -> (String, Vec<(String, String)>, String) {
+    let query = format!(
+        "{{ productOfferV2(itemId: {item_id}, page: 1, limit: 1) {{ nodes {{ itemId priceMin priceMax }} }} }}"
+    );
+    let body = json!({ "query": query }).to_string();
+    let signature = sign_request(&creds.affiliate_id, timestamp, &body, &creds.secret_key);
+    let auth = format!(
+        "SHA256 Credential={}, Timestamp={}, Signature={}",
+        creds.affiliate_id, timestamp, signature
+    );
     let headers = vec![
         ("content-type".to_string(), "application/json".to_string()),
-        ("x-affiliate-id".to_string(), "see fetch_live_offers".to_string()),
+        ("authorization".to_string(), auth),
     ];
-    (LIVE_GRAPHQL_URL.to_string(), headers, body.to_string())
+    (LIVE_GRAPHQL_URL.to_string(), headers, body)
 }
 
-/// Parses a live `productOfferV2` reply into offers. Expected node shape:
-/// `{ "sku": "CAMISETA-P", "price": "49.90", "stock": 12 }`. Price arrives as
-/// a decimal string and is converted with `decimal_price_to_cents`, so a
-/// provider float never becomes one of ours.
-pub fn parse_live_response(body: &[u8]) -> Result<Vec<Offer>, String> {
-    let reply: Value =
-        serde_json::from_slice(body).map_err(|e| format!("bad provider reply: {e}"))?;
+/// Parses a `productOfferV2` reply for a single requested `item_id`.
+///
+/// - `Err(OfferError)` when `errors` is present (even on HTTP 200), the JSON
+///   is invalid, the returned `itemId` does not match, or prices are invalid.
+/// - `Ok(None)` when `nodes` is empty.
+/// - `Ok(Some(ItemOffer))` when a valid matching offer is returned.
+pub fn parse_item_offer_response(
+    expected_item_id: i64,
+    body: &[u8],
+) -> Result<Option<ItemOffer>, OfferError> {
+    let reply: Value = serde_json::from_slice(body).map_err(|e| OfferError {
+        code: None,
+        message: format!("bad provider reply: {e}"),
+    })?;
+
+    if let Some(errors) = reply.get("errors").and_then(Value::as_array) {
+        if !errors.is_empty() {
+            let first = &errors[0];
+            let code = first.pointer("/extensions/code").and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            });
+            let msg = first
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("graphql error");
+            return Err(OfferError {
+                code,
+                message: truncate_chars(msg, MAX_ERROR_MESSAGE_CHARS),
+            });
+        }
+    }
+
     let nodes = reply
         .pointer("/data/productOfferV2/nodes")
         .and_then(Value::as_array)
-        .ok_or_else(|| "provider reply has no data.productOfferV2.nodes".to_string())?;
-    nodes
-        .iter()
-        .map(|n| {
-            let sku = n
-                .get("sku")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_uppercase())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "provider node without sku".to_string())?;
-            let price = n.get("price").and_then(Value::as_str).unwrap_or("");
-            let price_cents = decimal_price_to_cents(price)
-                .ok_or_else(|| format!("provider price is not a decimal: {price:?}"))?;
-            if price_cents <= 0 {
-                return Err("provider price must be positive".to_string());
-            }
-            Ok(Offer {
-                sku,
-                price_cents,
-                stock_quantity: n
-                    .get("stock")
-                    .and_then(Value::as_i64)
-                    .and_then(|s| i32::try_from(s).ok()),
-            })
-        })
-        .collect()
+        .ok_or_else(|| OfferError {
+            code: None,
+            message: "provider reply has no data.productOfferV2.nodes".to_string(),
+        })?;
+
+    let Some(node) = nodes.first() else {
+        return Ok(None);
+    };
+
+    let returned_id = node
+        .get("itemId")
+        .and_then(value_to_item_id)
+        .ok_or_else(|| OfferError {
+            code: None,
+            message: "provider node missing valid itemId".to_string(),
+        })?;
+
+    if returned_id != expected_item_id {
+        return Err(OfferError {
+            code: None,
+            message: format!(
+                "provider returned itemId {returned_id}, expected {expected_item_id}"
+            ),
+        });
+    }
+
+    let price_min_cents = node
+        .get("priceMin")
+        .and_then(value_to_price_cents)
+        .ok_or_else(|| OfferError {
+            code: None,
+            message: "provider node missing valid priceMin".to_string(),
+        })?;
+
+    let price_max_cents = node
+        .get("priceMax")
+        .and_then(value_to_price_cents)
+        .ok_or_else(|| OfferError {
+            code: None,
+            message: "provider node missing valid priceMax".to_string(),
+        })?;
+
+    Ok(Some(ItemOffer {
+        item_id: returned_id,
+        price_min_cents,
+        price_max_cents,
+    }))
+}
+
+/// Builds the `upsert_product` action without `parent_sku` or `title`, so the
+/// core rejects unknown SKUs instead of creating a new variant.
+pub fn offer_to_sync(sku: &str, price_cents: i64) -> Value {
+    json!({
+        "type": "upsert_product",
+        "sku": sku,
+        "price_cents": price_cents,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn config() -> Value {
-        json!({ "affiliate_id": "123", "secret_key": "s3cr3t", "sandbox": true })
-    }
-
     #[test]
-    fn credentials_default_to_sandbox() {
-        let creds = Credentials::from_config(&json!({
-            "affiliate_id": "123", "secret_key": "s3cr3t",
-        }))
-        .unwrap();
-        assert!(creds.sandbox);
-        assert!(creds.use_mock());
-    }
-
-    #[test]
-    fn credentials_reject_blanks() {
+    fn credentials_reject_blanks_and_ignore_old_keys() {
         assert!(Credentials::from_config(&json!({ "secret_key": "x" })).is_err());
         assert!(Credentials::from_config(&json!({ "affiliate_id": "x" })).is_err());
-        assert!(Credentials::from_config(&config()).is_ok());
-    }
-
-    #[test]
-    fn fake_keys_stay_offline_even_outside_sandbox() {
         let creds = Credentials::from_config(&json!({
-            "affiliate_id": "test", "secret_key": "test", "sandbox": false,
+            "affiliate_id": " 123456 ",
+            "secret_key": " s3cr3t ",
+            "legacy_flag": true
         }))
         .unwrap();
-        assert!(creds.use_mock());
-    }
-
-    #[test]
-    fn real_keys_outside_sandbox_go_live() {
-        let creds = Credentials::from_config(&json!({
-            "affiliate_id": "live-99", "secret_key": "live-secret", "sandbox": false,
-        }))
-        .unwrap();
-        assert!(!creds.use_mock());
+        assert_eq!(creds.affiliate_id, "123456");
+        assert_eq!(creds.secret_key, "s3cr3t");
     }
 
     #[test]
@@ -275,65 +302,124 @@ mod tests {
         assert_eq!(decimal_price_to_cents("49.90"), Some(4990));
         assert_eq!(decimal_price_to_cents("49.9"), Some(4990));
         assert_eq!(decimal_price_to_cents("49"), Some(4900));
+        assert_eq!(decimal_price_to_cents("29.900"), Some(2990));
+        assert_eq!(decimal_price_to_cents("29.9000"), Some(2990));
         assert_eq!(decimal_price_to_cents("0.99"), Some(99));
         assert_eq!(decimal_price_to_cents(" 19.90 "), Some(1990));
+        assert_eq!(decimal_price_to_cents("0"), None);
+        assert_eq!(decimal_price_to_cents("0.00"), None);
         assert_eq!(decimal_price_to_cents(""), None);
         assert_eq!(decimal_price_to_cents("-5.00"), None);
         assert_eq!(decimal_price_to_cents("19.999"), None);
+        assert_eq!(decimal_price_to_cents("29.901"), None);
         assert_eq!(decimal_price_to_cents("abc"), None);
         assert_eq!(decimal_price_to_cents("19.9.0"), None);
     }
 
     #[test]
-    fn mock_is_deterministic_and_matches_fixture() {
-        let skus = vec!["camiseta-p".to_string(), "CAMISETA-M".to_string()];
-        let first = mock_offers(&skus);
-        let second = mock_offers(&skus);
-        assert_eq!(first, second);
-        assert_eq!(
-            first[0],
-            Offer { sku: "CAMISETA-P".to_string(), price_cents: 4990, stock_quantity: Some(12) }
-        );
-        assert_eq!(first[1].price_cents, 5490);
-        assert!(first.iter().all(|o| o.price_cents > 0));
+    fn signature_matches_independent_sha256_vector() {
+        // Independent vector:
+        // printf '%s' '1234561700000000{"query":"{ productOfferV2(itemId: 42, page: 1, limit: 1) { nodes { itemId priceMin priceMax } } }"}mysecret' | sha256sum
+        let body = r#"{"query":"{ productOfferV2(itemId: 42, page: 1, limit: 1) { nodes { itemId priceMin priceMax } } }"}"#;
+        let expected = "38110e128e810dce50a3fdad49ab28d2e0f31d24c468d51bf283aefbf68f6f48";
+        assert_eq!(sign_request("123456", 1_700_000_000, body, "mysecret"), expected);
     }
 
     #[test]
-    fn response_maps_to_product_sync_with_parent_sku() {
-        let body = br#"{"data":{"productOfferV2":{"nodes":[
-            {"sku":"CAMISETA-P","price":"49.90","stock":12},
-            {"sku":"CAMISETA-M","price":"54.90","stock":7}
-        ]}}}"#;
-        let offers = parse_live_response(body).unwrap();
-        assert_eq!(offers.len(), 2);
-        let sync = offer_to_sync("CAMISETA", &offers[0]);
+    fn build_live_request_signs_exact_body_and_hides_secret() {
+        let creds = Credentials {
+            affiliate_id: "123456".to_string(),
+            secret_key: "mysecret".to_string(),
+        };
+        let (url, headers, body) = build_live_request(&creds, 42, 1_700_000_000);
+        assert_eq!(url, "https://open-api.affiliate.shopee.com.br/graphql");
         assert_eq!(
-            sync,
+            body,
+            r#"{"query":"{ productOfferV2(itemId: 42, page: 1, limit: 1) { nodes { itemId priceMin priceMax } } }"}"#
+        );
+        let auth = headers
+            .iter()
+            .find(|(k, _)| k == "authorization")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert_eq!(
+            auth,
+            "SHA256 Credential=123456, Timestamp=1700000000, Signature=38110e128e810dce50a3fdad49ab28d2e0f31d24c468d51bf283aefbf68f6f48"
+        );
+        assert!(!auth.contains("mysecret"));
+        assert!(!body.contains("mysecret"));
+    }
+
+    #[test]
+    fn parse_accepts_string_and_number_prices_and_item_id() {
+        let with_strings = br#"{"data":{"productOfferV2":{"nodes":[
+            {"itemId":"12345","priceMin":"49.900","priceMax":"59.9"}
+        ]}}}"#;
+        assert_eq!(
+            parse_item_offer_response(12345, with_strings).unwrap(),
+            Some(ItemOffer {
+                item_id: 12345,
+                price_min_cents: 4990,
+                price_max_cents: 5990,
+            })
+        );
+
+        let with_numbers = br#"{"data":{"productOfferV2":{"nodes":[
+            {"itemId":12345,"priceMin":29.9,"priceMax":29.90}
+        ]}}}"#;
+        assert_eq!(
+            parse_item_offer_response(12345, with_numbers).unwrap(),
+            Some(ItemOffer {
+                item_id: 12345,
+                price_min_cents: 2990,
+                price_max_cents: 2990,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_handles_empty_nodes_and_mismatched_item_id() {
+        let empty = br#"{"data":{"productOfferV2":{"nodes":[]}}}"#;
+        assert_eq!(parse_item_offer_response(10, empty).unwrap(), None);
+
+        let wrong_id = br#"{"data":{"productOfferV2":{"nodes":[
+            {"itemId":"99","priceMin":"10.00","priceMax":"10.00"}
+        ]}}}"#;
+        assert!(parse_item_offer_response(10, wrong_id).is_err());
+    }
+
+    #[test]
+    fn parse_handles_graphql_errors_with_http_200() {
+        let body = br#"{"errors":[{"message":"Invalid Signature","extensions":{"code":10020}}],"data":null}"#;
+        let err = parse_item_offer_response(10, body).unwrap_err();
+        assert_eq!(err.code, Some(10020));
+        assert!(err.is_fatal());
+        assert!(err.display().contains("10020"));
+        assert!(err.display().contains("Invalid Signature"));
+
+        let rate_limit = br#"{"errors":[{"message":"Rate limit","extensions":{"code":10030}}]}"#;
+        assert!(parse_item_offer_response(10, rate_limit).unwrap_err().is_fatal());
+
+        let no_access = br#"{"errors":[{"message":"No access","extensions":{"code":10035}}]}"#;
+        assert!(parse_item_offer_response(10, no_access).unwrap_err().is_fatal());
+
+        let other = br#"{"errors":[{"message":"Item unavailable","extensions":{"code":11001}}]}"#;
+        let err = parse_item_offer_response(10, other).unwrap_err();
+        assert!(!err.is_fatal());
+    }
+
+    #[test]
+    fn offer_to_sync_omits_parent_sku_and_title() {
+        let action = offer_to_sync("SHOPEE-12345", 4990);
+        assert_eq!(
+            action,
             json!({
                 "type": "upsert_product",
-                "sku": "CAMISETA-P",
-                "parent_sku": "CAMISETA",
+                "sku": "SHOPEE-12345",
                 "price_cents": 4990,
             })
         );
-        let stock = offer_to_stock(&offers[0]).unwrap();
-        assert_eq!(
-            stock,
-            json!({
-                "type": "set_variant_stock",
-                "sku": "CAMISETA-P",
-                "stock_quantity": 12,
-            })
-        );
-    }
-
-    #[test]
-    fn live_response_rejects_bad_prices() {
-        let zero = br#"{"data":{"productOfferV2":{"nodes":[{"sku":"X","price":"0.00"}]}}}"#;
-        assert!(parse_live_response(zero).is_err());
-        let text = br#"{"data":{"productOfferV2":{"nodes":[{"sku":"X","price":"free"}]}}}"#;
-        assert!(parse_live_response(text).is_err());
-        let missing = br#"{"data":{}}"#;
-        assert!(parse_live_response(missing).is_err());
+        assert!(action.get("parent_sku").is_none());
+        assert!(action.get("title").is_none());
     }
 }
