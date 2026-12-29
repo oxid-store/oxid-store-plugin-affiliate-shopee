@@ -1,9 +1,10 @@
 //! Isolated Shopee Affiliate provider client.
 //!
 //! Everything this plugin knows about the provider lives here: endpoint,
-//! SHA256 request signing, the GraphQL `productOfferV2` query/response shapes,
-//! and the mapping to `upsert_product` actions. `lib.rs` only moves data
-//! between the core and this module.
+//! SHA256 request signing, Shopee URL parsing / short-link redirect extraction,
+//! the GraphQL `productOfferV2` query/response shapes, and the mapping to
+//! `upsert_product` actions. `lib.rs` only moves data between the core and
+//! this module.
 //!
 //! Money is integer cents (`i64`) everywhere. No floats, no exceptions.
 
@@ -13,8 +14,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 /// Live GraphQL endpoint of the Shopee Affiliate Open API. Named in
-/// `manifest.json` `permissions`, the only host this plugin may call.
+/// `manifest.json` `permissions`.
 pub const LIVE_GRAPHQL_URL: &str = "https://open-api.affiliate.shopee.com.br/graphql";
+
+/// Exact hosts allowed for affiliate links.
+const SHORT_HOST: &str = "s.shopee.com.br";
+const LONG_HOSTS: [&str; 2] = ["shopee.com.br", "www.shopee.com.br"];
 
 /// Max length kept when formatting a GraphQL error message.
 const MAX_ERROR_MESSAGE_CHARS: usize = 200;
@@ -45,7 +50,10 @@ impl Credentials {
         if secret_key.is_empty() {
             return Err("fill in secret_key".to_string());
         }
-        Ok(Self { affiliate_id, secret_key })
+        Ok(Self {
+            affiliate_id,
+            secret_key,
+        })
     }
 }
 
@@ -91,6 +99,119 @@ fn truncate_chars(text: &str, max: usize) -> String {
     out
 }
 
+/// Splits an `https://` URL into `(lowercased_host, path)` after stripping
+/// query and fragment. Rejects non-https schemes, empty hosts, userinfo,
+/// ports, backslashes, or whitespace in the authority.
+pub fn split_https_url(raw: &str) -> Option<(String, &str)> {
+    let url = raw.trim();
+    if url.len() < 8 || !url[..8].eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let rest = &url[8..];
+    let without_qf = match rest.find(['?', '#']) {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    let (authority, path) = match without_qf.find('/') {
+        Some(idx) => (&without_qf[..idx], &without_qf[idx..]),
+        None => (without_qf, ""),
+    };
+    if authority.is_empty()
+        || authority.contains(['@', ':', '\\'])
+        || authority.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some((authority.to_ascii_lowercase(), path))
+}
+
+/// True when `url` is an `https://` URL whose exact host is `s.shopee.com.br`.
+pub fn is_short_shopee_url(url: &str) -> bool {
+    matches!(split_https_url(url), Some((host, _)) if host == SHORT_HOST)
+}
+
+/// True when `url` is an `https://` URL whose exact host is one of the allowed
+/// Shopee affiliate hosts (`s.shopee.com.br`, `shopee.com.br`, `www.shopee.com.br`).
+pub fn is_allowed_shopee_url(url: &str) -> bool {
+    matches!(
+        split_https_url(url),
+        Some((host, _)) if host == SHORT_HOST || LONG_HOSTS.contains(&host.as_str())
+    )
+}
+
+fn parse_positive_i64_digits(raw: &str) -> Option<i64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val: i64 = raw.parse().ok()?;
+    if val <= 0 {
+        return None;
+    }
+    Some(val)
+}
+
+/// Extracts the Shopee `itemId` from a long `shopee.com.br` or
+/// `www.shopee.com.br` `https://` URL. Ignores query strings and fragments.
+///
+/// Supported path shapes:
+/// - `/product/<shop>/<item>`
+/// - `/<any>/<shop>/<item>` (last two segments numeric)
+/// - `...-i.<shop>.<item>`
+pub fn parse_item_id_from_url(raw: &str) -> Option<i64> {
+    let (host, path) = split_https_url(raw)?;
+    if !LONG_HOSTS.contains(&host.as_str()) {
+        return None;
+    }
+    let trimmed = path.trim_end_matches('/');
+    let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+
+    if segments.len() >= 3 {
+        let shop = segments[segments.len() - 2];
+        let item = segments[segments.len() - 1];
+        if parse_positive_i64_digits(shop).is_some() {
+            if let Some(id) = parse_positive_i64_digits(item) {
+                return Some(id);
+            }
+        }
+    }
+
+    let last = *segments.last()?;
+    let (_, ids) = last.rsplit_once("-i.")?;
+    let (shop, item) = ids.split_once('.')?;
+    if item.contains('.') || parse_positive_i64_digits(shop).is_none() {
+        return None;
+    }
+    parse_positive_i64_digits(item)
+}
+
+/// Extracts the first `href="..."` from a 3xx redirect HTML body whose exact
+/// host is `shopee.com.br` or `www.shopee.com.br`, decodes `&amp;`, and parses
+/// the `itemId`.
+pub fn extract_redirect_item_id(html: &str) -> Option<i64> {
+    let lower = html.to_ascii_lowercase();
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find("href=\"") {
+        let value_start = cursor + rel + "href=\"".len();
+        let Some(rel_end) = html[value_start..].find('"') else {
+            break;
+        };
+        let value_end = value_start + rel_end;
+        let decoded = html[value_start..value_end].replace("&amp;", "&");
+        if let Some((host, _)) = split_https_url(&decoded) {
+            if LONG_HOSTS.contains(&host.as_str()) {
+                return parse_item_id_from_url(&decoded);
+            }
+        }
+        cursor = value_end + 1;
+    }
+    None
+}
+
+/// Returns true for HTTP redirect statuses returned by `s.shopee.com.br`.
+pub fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
 /// Turns a positive decimal price string such as `"19.90"` or `"29.900"` into
 /// integer cents without touching floats. Accepts trailing zeros beyond two
 /// fraction digits; rejects other extra digits, zero, and negative values.
@@ -105,9 +226,7 @@ pub fn decimal_price_to_cents(raw: &str) -> Option<i64> {
     if parts.next().is_some() || whole.is_empty() {
         return None;
     }
-    if !whole.bytes().all(|b| b.is_ascii_digit())
-        || !frac.bytes().all(|b| b.is_ascii_digit())
-    {
+    if !whole.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     if frac.len() > 2 {
@@ -269,12 +388,30 @@ pub fn parse_item_offer_response(
     }))
 }
 
-/// Builds the `upsert_product` action without `parent_sku` or `title`, so the
-/// core rejects unknown SKUs instead of creating a new variant.
-pub fn offer_to_sync(sku: &str, price_cents: i64) -> Value {
-    json!({
+/// Builds the `upsert_product` price update action. Includes `product_id` when
+/// available and omits `title`/`parent_sku` so unknown SKUs are refused.
+pub fn offer_to_sync(product_id: Option<&str>, sku: &str, price_cents: i64) -> Value {
+    let mut action = json!({
         "type": "upsert_product",
         "sku": sku,
+        "price_cents": price_cents,
+    });
+    if let Some(pid) = product_id {
+        if !pid.is_empty() {
+            action["product_id"] = Value::String(pid.to_string());
+        }
+    }
+    action
+}
+
+/// Builds the `upsert_product` action that creates a single default variant on
+/// a link-only affiliate product.
+pub fn offer_to_create(product_id: &str, sku: &str, price_cents: i64) -> Value {
+    json!({
+        "type": "upsert_product",
+        "product_id": product_id,
+        "sku": sku,
+        "variant_title": "Padrão",
         "price_cents": price_cents,
     })
 }
@@ -295,6 +432,82 @@ mod tests {
         .unwrap();
         assert_eq!(creds.affiliate_id, "123456");
         assert_eq!(creds.secret_key, "s3cr3t");
+    }
+
+    #[test]
+    fn url_parsing_supports_all_three_formats_and_ignores_query_fragment() {
+        assert_eq!(
+            parse_item_id_from_url("https://shopee.com.br/product/1087841378/21199027010"),
+            Some(21199027010)
+        );
+        assert_eq!(
+            parse_item_id_from_url(
+                "https://www.shopee.com.br/opaanlp/1087841378/21199027010?__mobile__=1#top"
+            ),
+            Some(21199027010)
+        );
+        assert_eq!(
+            parse_item_id_from_url(
+                "https://shopee.com.br/Fone-Bluetooth-i.1087841378.21199027010?sp_atk=abc#frag"
+            ),
+            Some(21199027010)
+        );
+        assert_eq!(
+            parse_item_id_from_url("https://shopee.com.br/product/1087841378/21199027010/"),
+            Some(21199027010)
+        );
+        assert_eq!(
+            parse_item_id_from_url("https://shopee.com.br/opaanlp/1087841378/0"),
+            None
+        );
+        assert_eq!(
+            parse_item_id_from_url("https://shopee.com.br/opaanlp/abc/21199027010"),
+            None
+        );
+        assert_eq!(
+            parse_item_id_from_url("https://s.shopee.com.br/abc123"),
+            None
+        );
+    }
+
+    #[test]
+    fn url_host_check_rejects_fake_and_insecure_hosts() {
+        assert!(is_allowed_shopee_url("https://s.shopee.com.br/9ABC123"));
+        assert!(is_allowed_shopee_url("https://shopee.com.br/product/1/2"));
+        assert!(is_allowed_shopee_url("https://www.shopee.com.br/product/1/2"));
+        assert!(is_short_shopee_url("https://s.shopee.com.br/9ABC123"));
+        assert!(!is_short_shopee_url("https://shopee.com.br/product/1/2"));
+
+        assert!(!is_allowed_shopee_url("https://shopee.com.br.evil.com/product/1/2"));
+        assert!(!is_allowed_shopee_url("https://evilshopee.com.br/product/1/2"));
+        assert!(!is_allowed_shopee_url("https://evil.com/?next=https://shopee.com.br/product/1/2"));
+        assert!(!is_allowed_shopee_url("https://shopee.com.br@evil.com/product/1/2"));
+        assert!(!is_allowed_shopee_url("https://shopee.com.br:8443/product/1/2"));
+        assert!(!is_allowed_shopee_url("http://shopee.com.br/product/1/2"));
+        assert_eq!(
+            parse_item_id_from_url("https://shopee.com.br.evil.com/product/1/2"),
+            None
+        );
+        assert_eq!(
+            parse_item_id_from_url("https://evilshopee.com.br/product/1/2"),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_redirect_handles_real_301_html_body() {
+        let html = r#"<a href="https://shopee.com.br/opaanlp/1087841378/21199027010?__mobile__=1&amp;exp_group=rollout&amp;gads_t_sig=xyz">Moved Permanently</a>."#;
+        assert_eq!(extract_redirect_item_id(html), Some(21199027010));
+
+        let fake_first = r#"<a href="https://shopee.com.br.evil.com/product/1/2">bad</a><a href="https://www.shopee.com.br/product/1087841378/21199027010?a=1&amp;b=2">ok</a>"#;
+        assert_eq!(extract_redirect_item_id(fake_first), Some(21199027010));
+
+        assert_eq!(extract_redirect_item_id("<html>no link</html>"), None);
+        for status in [301, 302, 303, 307, 308] {
+            assert!(is_redirect_status(status));
+        }
+        assert!(!is_redirect_status(200));
+        assert!(!is_redirect_status(404));
     }
 
     #[test]
@@ -409,17 +622,32 @@ mod tests {
     }
 
     #[test]
-    fn offer_to_sync_omits_parent_sku_and_title() {
-        let action = offer_to_sync("SHOPEE-12345", 4990);
+    fn offer_to_sync_includes_product_id_and_omits_parent_sku_and_title() {
+        let action = offer_to_sync(Some("prod-123"), "SHOPEE-12345", 4990);
         assert_eq!(
             action,
             json!({
                 "type": "upsert_product",
+                "product_id": "prod-123",
                 "sku": "SHOPEE-12345",
                 "price_cents": 4990,
             })
         );
         assert!(action.get("parent_sku").is_none());
         assert!(action.get("title").is_none());
+    }
+
+    #[test]
+    fn offer_to_create_emits_expected_shape() {
+        assert_eq!(
+            offer_to_create("prod-abc", "SHOPEE-12345", 3990),
+            json!({
+                "type": "upsert_product",
+                "product_id": "prod-abc",
+                "sku": "SHOPEE-12345",
+                "variant_title": "Padrão",
+                "price_cents": 3990,
+            })
+        );
     }
 }

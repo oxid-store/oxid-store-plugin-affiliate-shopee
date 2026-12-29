@@ -1,9 +1,7 @@
 # Shopee Affiliate Sync
 
-`integration` plugin for OxidStore that reads affiliate products via
-`read_products`, queries the Shopee Affiliate Open API (`productOfferV2`) by
-`itemId`, and emits `upsert_product` price updates (never creating variants or
-modifying stock).
+`integration` plugin for OxidStore that creates and updates prices of affiliate
+products using the Shopee Affiliate Open API (`productOfferV2`).
 
 > **Upgrade notice for 0.1.0 users:** version 0.1.0 shipped with a draft
 > behavior that overwrote prices and stock across the entire catalog, including
@@ -14,50 +12,79 @@ modifying stock).
 
 | Grant | Why |
 | :--- | :--- |
-| `capabilities.read: products` | Read affiliate products, SKUs, and current prices |
+| `capabilities.read: products` | Read affiliate products, `affiliate_url`, SKUs, and current prices |
 | Host `open-api.affiliate.shopee.com.br` | Shopee Affiliate Open API GraphQL endpoint |
-| Action `upsert_product` | Updates price only (`sku` and `price_cents`, no `parent_sku` or `title`) |
+| Host `s.shopee.com.br` | Follow short affiliate links (without auth headers) to extract the `itemId` |
+| Action `upsert_product` | Creates the default variant for link-only products and updates prices |
 | Settings `affiliate_id` (App ID), `secret_key` | Credentials for SHA256 request signing; `secret_key` is encrypted and never logged |
 
-## SKU format and finding the `itemId`
+## Primary flow: paste the Shopee affiliate link
 
-Only products with `product_type == "affiliate"` and `status != "archived"` are
-processed. Variants must use one of these SKU formats (trimmed, uppercase):
+> **Requires OxidStore `0.0.26` or newer** for automatic variant creation from
+> `affiliate_url`. On older cores without `affiliate_url`, no link candidates
+> are processed and SKU-based price sync keeps working as before.
+
+1. Create an **affiliate** product (not archived) with no variants and paste
+   the Shopee link in `affiliate_url`.
+2. Accepted `https://` hosts (exact match only): `s.shopee.com.br`,
+   `shopee.com.br`, and `www.shopee.com.br`.
+3. For long links, the plugin extracts `itemId` from:
+   - `https://shopee.com.br/product/<shopId>/<itemId>`
+   - `https://shopee.com.br/<any>/<shopId>/<itemId>` (last two segments numeric)
+   - `https://shopee.com.br/...-i.<shopId>.<itemId>`
+4. For `s.shopee.com.br` short links, it sends a `GET` with no body and no
+   authorization header, expects a `301`/`302`/`303`/`307`/`308` response, and
+   extracts the first `shopee.com.br` / `www.shopee.com.br` `href` from the HTML
+   body.
+5. It queries `productOfferV2` and creates a **single** default variant
+   (`"variant_title": "Padrão"`) priced at `priceMin`, because the API does not
+   report prices per variation.
+6. The generated SKU is `SHOPEE-<itemId>`. If that SKU already exists anywhere
+   in the catalog (or was already emitted in the same run), it appends the first
+   8 uppercase characters of `product_id`: `SHOPEE-<itemId>-<PREFIX8>`.
+
+Products that already have any variant never get another variant created.
+
+## Alternative: manual SKU
+
+You can still manage variants manually using one of these SKU formats (trimmed,
+uppercase) on non-archived `product_type == "affiliate"` products:
 
 - `SHOPEE-<itemId>`
 - `SHOPEE-<itemId>-<suffix>`
 
 `<itemId>` must contain digits only, be greater than `0`, and fit in a signed
-64-bit integer (`i64`). Everything else (including physical products and plain
-SKUs) is ignored.
-
-To find the `itemId` in a Shopee listing URL:
-
-- `https://shopee.com.br/...-i.<shopId>.<itemId>` → use `<itemId>`
-- `https://shopee.com.br/product/<shopId>/<itemId>` → use `<itemId>`
+64-bit integer (`i64`).
 
 ## Pricing rule
 
 `productOfferV2` only returns the listing's lowest (`priceMin`) and highest
-(`priceMax`) price, not per-variation prices:
+(`priceMax`) price, not per-variation prices. The rule applies **per product +
+`itemId`**:
 
-- **Single variant** for an `itemId`: receives `priceMin`.
-- **Multiple variants** for an `itemId`: all receive the price only when
-  `priceMin == priceMax`; if they differ, none are changed and the plugin logs
-  that pricing for those options is manual.
+- **Single variant** in that product for the `itemId`: receives `priceMin`.
+- **Multiple variants** in that product for the `itemId`: all receive the price
+  only when `priceMin == priceMax`; if they differ, none are changed and the
+  plugin logs that pricing for those options is manual.
+- Two different products pointing to the same `itemId` (each with one variant)
+  both update independently, while the API is queried only once per run for
+  that `itemId`.
 - Unchanged prices do not emit an action.
-- Actions omit `parent_sku` and `title`, so unknown SKUs are refused by the
-  core instead of creating variants.
+- Price updates include `product_id`, `sku`, and `price_cents` (no `title` or
+  `parent_sku`).
 - Prices are integer cents (`i64`) everywhere.
 
 ## Rate limit and hourly rotation
 
-The core limits each plugin call to 10 seconds and at most 50 actions. This
-plugin queries up to **10 distinct `itemId`s per hourly run** using stateless
-round-robin rotation:
+The core limits each plugin call to 10 seconds and at most 50 actions. Each
+hourly run queries up to **10 distinct items** total:
+
+- Up to **5 new link candidates** (round-robin per hour).
+- Remaining slots go to **existing SKU updates** (round-robin per hour). Unused
+  new-candidate slots are automatically given to updates.
 
 ```text
-start = ((unix_now / 3600) * 10) % total_items
+start = ((unix_now / 3600) * limit) % total_items
 ```
 
 Error codes `10020` (credential/signature), `10030` (rate limit), and `10035`
@@ -80,7 +107,9 @@ It runs `cargo build --release --target wasm32-unknown-unknown` in
 cargo test
 ```
 
-The test suite covers SKU parsing, product/variant filtering, independent
-SHA256 signing vector verification, `priceMin`/`priceMax` parsing (strings,
-numbers, trailing zeros, rejections), GraphQL errors with HTTP 200, single vs.
-multi-variant rules, unchanged price skipping, and hourly round-robin rotation.
+The test suite covers URL parsing (3 formats, query/fragment stripping), exact
+host validation, real 301 HTML redirect extraction, SKU parsing, old cores
+without `affiliate_url`, duplicate SKU suffixing, two products sharing an
+`itemId`, per-product single/multi-variant pricing rules, budget allocation and
+round-robin rotation, SHA256 signing vector verification, `priceMin`/`priceMax`
+parsing, and GraphQL errors with HTTP 200.

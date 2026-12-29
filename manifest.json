@@ -1,12 +1,12 @@
 {
   "slug": "affiliate-shopee",
   "name": "Shopee Affiliate Sync",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "OxidStore",
-  "description": "Syncs prices of affiliate products from the Shopee Affiliate Open API (productOfferV2) by itemId SKU.",
+  "description": "Creates and updates affiliate product prices from the Shopee Affiliate Open API (productOfferV2) using the product's affiliate link or SHOPEE-<itemId> SKU.",
   "type": "integration",
   "category": "marketing",
-  "permissions": ["open-api.affiliate.shopee.com.br"],
+  "permissions": ["open-api.affiliate.shopee.com.br", "s.shopee.com.br"],
   "integration": {
     "schedule_minutes": 60,
     "actions": ["upsert_product"]
